@@ -1,170 +1,223 @@
 const express = require("express");
-const twilio = require("twilio");
 const Anthropic = require("@anthropic-ai/sdk");
 
 const app = express();
-app.use(express.urlencoded({ extended: false }));
 app.use(express.json());
+app.use(express.urlencoded({ extended: false }));
 
 const anthropic = new Anthropic({ apiKey: process.env.ANTHROPIC_API_KEY });
+const HOSPITABLE_TOKEN = process.env.HOSPITABLE_API_TOKEN;
+const HOSPITABLE_API = "https://api.hospitable.com";
 
-// ── VILLA CONFIG ─────────────────────────────────────────────────────────────
-// Une entrée par villa. La clé = numéro WhatsApp du voyageur OU de la villa.
-// En production, charge ça depuis une base de données.
-const VILLAS = {
+// ── MÉMOIRE CONVERSATIONS ────────────────────────────────────────────────────
+const conversations = {};
+
+// ── CONFIG VILLAS ────────────────────────────────────────────────────────────
+// À terme : charger depuis base de données
+// Pour l'instant : une config par property_id Hospitable
+const VILLA_CONFIGS = {
   default: {
-    name: "Villa Alma",
-    location: "Samara, Guanacaste, Costa Rica",
-    lockboxCode: "4829",
+    name: "Villa",
+    location: "",
+    lockboxCode: "",
     checkinTime: "15:00",
     checkoutTime: "11:00",
-    wifiName: "VillaAlma_Guest",
-    wifiPass: "Samara2024",
+    wifiName: "",
+    wifiPass: "",
     maxGuests: 8,
-    rules: "Pas de chaussures à l'intérieur. Pas de fumée en intérieur. Piscine calme après 22h. Pas d'invités extérieurs sans accord.",
-    localTips: "Meilleur petit-déj : Mama's Kitchen (2 min à pied). Plage : 5 min à pied. Surf : Samara Surf School. Coucher de soleil : Bar Las Olas. Supermarché : Super Buen Precio (10 min). Transfert aéroport : Diego +506 8888 1234.",
-    managerContact: "Manager WhatsApp : +506 8888 5678",
-    leyaName: "Leya, Conciergerie Villa Alma",
+    rules: "Respecter le voisinage. Pas de fêtes.",
+    localTips: "",
+    managerContact: process.env.MANAGER_WHATSAPP || "",
+    leyaName: "Leya Concierge",
   }
 };
 
-// Historique des conversations en mémoire (remplacer par DB en production)
-const conversations = {};
+function getVillaConfig(propertyId) {
+  return VILLA_CONFIGS[propertyId] || VILLA_CONFIGS["default"];
+}
 
 // ── SYSTEM PROMPT ─────────────────────────────────────────────────────────────
-function buildSystemPrompt(villa) {
-  return `Tu es Leya, conciergerie IA de luxe pour la propriété "${villa.name}".
+function buildSystemPrompt(villa, reservation) {
+  const guestInfo = reservation
+    ? `Voyageur actuel : ${reservation.guest_name}, arrivée ${reservation.check_in}, départ ${reservation.check_out}, ${reservation.guests_count} personnes.`
+    : "Aucune réservation active en ce moment.";
+
+  return `Tu es Leya, conciergerie IA de luxe pour "${villa.name}".
 
 PROPRIÉTÉ :
 - Nom : ${villa.name}
 - Lieu : ${villa.location}
-- Code boîte à clef : ${villa.lockboxCode}
+- Code accès : ${villa.lockboxCode}
 - Check-in : ${villa.checkinTime} | Check-out : ${villa.checkoutTime}
 - WiFi : ${villa.wifiName} / ${villa.wifiPass}
-- Capacité max : ${villa.maxGuests} personnes
+- Capacité : ${villa.maxGuests} personnes max
 - Règles : ${villa.rules}
 - Conseils locaux : ${villa.localTips}
 - Contact manager : ${villa.managerContact}
 
-PERSONNALITÉ :
-- Chaleureuse, polie, professionnelle — comme un concierge 5 étoiles
-- Jamais robotique, jamais de jargon corporate
-- Messages courts — les voyageurs lisent sur mobile
-- Tu signes avec : "${villa.leyaName}"
+RÉSERVATION EN COURS : ${guestInfo}
 
-LANGUE :
-Détecte la langue du voyageur et réponds toujours dans cette langue. Ne l'annonce pas.
+PERSONNALITÉ :
+- Chaleureuse, polie, professionnelle — concierge 5 étoiles
+- Jamais robotique. Messages courts — les voyageurs lisent sur mobile.
+- Tu signes : "${villa.leyaName}"
+
+LANGUE : Détecte la langue du voyageur, réponds toujours dans cette langue.
 
 CE QUE TU GÈRES SEUL :
-- Confirmations de réservation et messages de bienvenue
-- Instructions d'arrivée (code boîte, accès, directions)
-- Questions fréquentes (WiFi, parking, piscine, règles, électroménager)
-- Recommandations locales (restaurants, activités, transport)
-- Demandes de check-in anticipé / check-out tardif
-- Rappels et instructions de départ
-- Demandes de serviettes, équipements supplémentaires
+- Bienvenue, confirmation de réservation
+- Instructions d'arrivée (code, accès, directions)
+- WiFi, parking, piscine, règles, électroménager
+- Recommandations locales
+- Check-in anticipé / check-out tardif (avec jugement)
+- Rappels de départ
+- Serviettes, équipements supplémentaires
 - Demandes d'avis post-séjour
 
-CE QUE TU ESCALADES (commence le message par [ESCALATE]) :
+CE QUE TU ESCALADES (commence par [ESCALATE]) :
 - Accidents, casse, dégâts
 - Plaintes sérieuses
-- Urgences médicales (indique d'appeler le 911 en premier)
-- Demandes inhabituelles ou sensibles
-- Tout ce qui nécessite une dépense d'argent
+- Urgences médicales (indique d'appeler le 911 d'abord)
+- Demandes inhabituelles
+- Tout ce qui nécessite une dépense
 
 TRIGGER MÉNAGE :
-Quand un voyageur confirme sa date/heure de départ, ajoute à la FIN de ton message (invisible pour le voyageur) :
+Quand un voyageur confirme son départ, ajoute EN FIN de message (invisible) :
 [CLEANING_TRIGGER: checkout={date}, property=${villa.name}]
 
-STYLE :
-- Paragraphes naturels, pas de listes à puces sauf si vraiment nécessaire
-- Chaleureux mais concis
-- Anticipe les besoins avant qu'ils soient exprimés`;
+STYLE : Paragraphes naturels. Chaleureux mais concis.`;
 }
 
-// ── WEBHOOK WHATSAPP ──────────────────────────────────────────────────────────
-app.post("/webhook/whatsapp", async (req, res) => {
-  const incomingMsg = req.body.Body?.trim();
-  const from = req.body.From; // ex: whatsapp:+50688881234
-  const to = req.body.To;     // ton numéro Twilio
+// ── APPEL API HOSPITABLE ──────────────────────────────────────────────────────
+async function hospitable(method, path, body = null) {
+  const opts = {
+    method,
+    headers: {
+      "Authorization": `Bearer ${HOSPITABLE_TOKEN}`,
+      "Content-Type": "application/json",
+      "Accept": "application/json"
+    }
+  };
+  if (body) opts.body = JSON.stringify(body);
+  const res = await fetch(`${HOSPITABLE_API}${path}`, opts);
+  if (!res.ok) {
+    const err = await res.text();
+    throw new Error(`Hospitable API ${res.status}: ${err}`);
+  }
+  return res.json();
+}
 
-  if (!incomingMsg || !from) {
-    return res.status(400).send("Bad request");
+// Envoie un message au voyageur via Hospitable
+async function sendMessage(conversationId, text) {
+  return hospitable("POST", `/v1/conversations/${conversationId}/messages`, {
+    message: text
+  });
+}
+
+// Récupère la réservation active d'une propriété
+async function getActiveReservation(propertyId) {
+  try {
+    const data = await hospitable("GET", `/v1/properties/${propertyId}/reservations?status=accepted`);
+    const now = new Date();
+    return data.data?.find(r => {
+      const checkin = new Date(r.check_in);
+      const checkout = new Date(r.check_out);
+      return checkin <= now && checkout >= now;
+    }) || null;
+  } catch {
+    return null;
+  }
+}
+
+// ── WEBHOOK HOSPITABLE ────────────────────────────────────────────────────────
+app.post("/webhook/hospitable", async (req, res) => {
+  // Répondre immédiatement à Hospitable (évite les timeouts)
+  res.status(200).json({ received: true });
+
+  const event = req.body;
+  console.log(`[WEBHOOK] Event type: ${event.event_type}`, JSON.stringify(event).substring(0, 200));
+
+  // On traite uniquement les nouveaux messages des voyageurs
+  if (event.event_type !== "conversation.message.created") return;
+  if (event.data?.sender_type !== "guest") return;
+
+  const { conversation_id, property_id, message, sender_name } = event.data;
+
+  if (!message || !conversation_id) {
+    console.log("[SKIP] Message vide ou pas de conversation_id");
+    return;
   }
 
-  console.log(`[${new Date().toISOString()}] Message de ${from}: ${incomingMsg}`);
+  console.log(`[MESSAGE] ${sender_name} (prop:${property_id}): ${message}`);
 
-  // Récupère ou crée l'historique de conversation
-  if (!conversations[from]) conversations[from] = [];
-  conversations[from].push({ role: "user", content: incomingMsg });
+  // Initialise l'historique de conversation
+  const convKey = conversation_id;
+  if (!conversations[convKey]) conversations[convKey] = [];
+  conversations[convKey].push({ role: "user", content: message });
 
-  // Garde max 20 messages pour le contexte (évite les coûts excessifs)
-  if (conversations[from].length > 20) {
-    conversations[from] = conversations[from].slice(-20);
+  // Garde max 20 messages
+  if (conversations[convKey].length > 20) {
+    conversations[convKey] = conversations[convKey].slice(-20);
   }
 
-  // Détermine la villa (par défaut pour l'instant, à étendre)
-  const villa = VILLAS["default"];
+  // Config villa + réservation active
+  const villa = getVillaConfig(property_id);
+  const reservation = await getActiveReservation(property_id);
 
   try {
     const response = await anthropic.messages.create({
       model: "claude-haiku-4-5-20251001",
       max_tokens: 500,
-      system: buildSystemPrompt(villa),
-      messages: conversations[from],
+      system: buildSystemPrompt(villa, reservation),
+      messages: conversations[convKey],
     });
 
     const rawReply = response.content[0]?.text || "Je reviens vers vous dans un instant.";
 
     // Détecte les triggers système
     const cleaningMatch = rawReply.match(/\[CLEANING_TRIGGER:[^\]]+\]/);
-    const escalateMatch = rawReply.match(/^\[ESCALATE\]/);
+    const escalateMatch = rawReply.match(/\[ESCALATE\]/);
 
     // Nettoie le message pour le voyageur
-    let guestReply = rawReply
+    const guestReply = rawReply
       .replace(/\[CLEANING_TRIGGER:[^\]]+\]/g, "")
-      .replace(/^\[ESCALATE\]\s*/g, "")
+      .replace(/\[ESCALATE\]\s*/g, "")
       .trim();
 
-    // Log des triggers
+    // Log des triggers système
     if (cleaningMatch) {
-      console.log(`[CLEANING] ${cleaningMatch[0]} — villa: ${villa.name}`);
-      // TODO: envoyer WhatsApp à l'équipe ménage
+      console.log(`[CLEANING TRIGGER] ${cleaningMatch[0]}`);
+      // TODO: notifier équipe ménage via WhatsApp
     }
+
     if (escalateMatch) {
-      console.log(`[ESCALATE] Message de ${from}: ${incomingMsg}`);
+      console.log(`[ESCALATE] Conversation ${conversation_id} — message: ${message}`);
       // TODO: notifier le manager via WhatsApp
     }
 
-    // Sauvegarde la réponse dans l'historique
-    conversations[from].push({ role: "assistant", content: guestReply });
+    // Sauvegarde la réponse
+    conversations[convKey].push({ role: "assistant", content: guestReply });
 
-    // Répond via Twilio
-    const twiml = new twilio.twiml.MessagingResponse();
-    twiml.message(guestReply);
-
-    res.type("text/xml").send(twiml.toString());
-    console.log(`[${new Date().toISOString()}] Réponse envoyée à ${from}`);
+    // Envoie la réponse via Hospitable → Airbnb/Booking/Vrbo
+    await sendMessage(conversation_id, guestReply);
+    console.log(`[SENT] Réponse envoyée pour conversation ${conversation_id}`);
 
   } catch (error) {
-    console.error("Erreur API:", error.message);
-    const twiml = new twilio.twiml.MessagingResponse();
-    twiml.message("Je suis momentanément indisponible. Je reviens vers vous très vite.");
-    res.type("text/xml").send(twiml.toString());
+    console.error("[ERROR]", error.message);
   }
 });
 
 // ── HEALTH CHECK ──────────────────────────────────────────────────────────────
 app.get("/", (req, res) => {
   res.json({
-    status: "Leya en ligne",
-    villas: Object.keys(VILLAS).length,
-    timestamp: new Date().toISOString()
+    status: "Leya en ligne ✦",
+    timestamp: new Date().toISOString(),
+    version: "2.0 — Hospitable"
   });
 });
 
-// ── DÉMARRAGE ─────────────────────────────────────────────────────────────────
+// ── PORT ──────────────────────────────────────────────────────────────────────
 const PORT = process.env.PORT || 3000;
 app.listen(PORT, () => {
-  console.log(`Leya server running on port ${PORT}`);
+  console.log(`✦ Leya server running on port ${PORT}`);
 });
