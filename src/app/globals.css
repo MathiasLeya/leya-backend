@@ -1,0 +1,47 @@
+@import "tailwindcss";
+
+/* ── Charte Leya ──────────────────────────────────────────────────────────── */
+:root {
+  --background: #0a0a0a;
+  --surface: #111111;
+  --card: #161616;
+  --border: #222222;
+  --border-strong: #2a2a2a;
+  --accent: #c8a96e;
+  --accent-dim: #c8a96e22;
+  --foreground: #f0ede8;
+  --muted: #666666;
+  --subtle: #999999;
+}
+
+@theme inline {
+  --color-background: var(--background);
+  --color-surface: var(--surface);
+  --color-card: var(--card);
+  --color-border: var(--border);
+  --color-border-strong: var(--border-strong);
+  --color-accent: var(--accent);
+  --color-accent-dim: var(--accent-dim);
+  --color-foreground: var(--foreground);
+  --color-muted: var(--muted);
+  --color-subtle: var(--subtle);
+}
+
+body {
+  background: var(--background);
+  color: var(--foreground);
+  font-family: ui-sans-serif, system-ui, -apple-system, sans-serif;
+  -webkit-font-smoothing: antialiased;
+}
+
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+::-webkit-scrollbar-track {
+  background: var(--background);
+}
+::-webkit-scrollbar-thumb {
+  background: var(--border-strong);
+  border-radius: 3px;
+}
